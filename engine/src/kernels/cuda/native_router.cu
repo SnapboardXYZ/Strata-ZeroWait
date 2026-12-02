@@ -326,4 +326,77 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+
+__global__ void eh_prune_k10_kernel(int32_t* __restrict__ ids, float* __restrict__ weights,
+                                    int n_tok, int k_keep, float cum_prob, int k_min) {
+    const int t = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (t >= n_tok || threadIdx.x > 0) return;
+    int32_t* id = ids + (size_t) t * 10;
+    float* w = weights + (size_t) t * 10;
+    float orig_sum = 0.0f;
+    for (int r = 0; r < 10; ++r) orig_sum += w[r];
+    if (orig_sum <= 0.0f) return;
+    float kept_sum = 0.0f;
+    int actual_keep = 0;
+    const float target_mass = cum_prob * orig_sum;
+    for (int r = 0; r < 10; ++r) {
+        if (r < k_keep && (r < k_min || kept_sum < target_mass)) {
+            kept_sum += w[r];
+            ++actual_keep;
+        } else {
+            id[r] = -2;
+            w[r] = 0.0f;
+        }
+    }
+    if (actual_keep < 10 && kept_sum > 0.0f) {
+        const float scale = orig_sum / kept_sum;
+        for (int r = 0; r < actual_keep; ++r) w[r] *= scale;
+    }
+}
+
+void native_router_eh_prune(int32_t* ids, float* weights, int n_tok, int k_keep, float cum_prob, int k_min, void* stream) {
+    if (!stream || n_tok < 1) return;
+    eh_prune_k10_kernel<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+        ids, weights, n_tok, k_keep, cum_prob, k_min);
+}
+
+__global__ void __launch_bounds__(256) eh_cars_rows_kernel(const float* __restrict__ logits,
+                                                           const int32_t* __restrict__ m_out,
+                                                           const int32_t* __restrict__ m_tok,
+                                                           int T, int n_vocab, float* __restrict__ m_cars) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const float* row = logits + (size_t) t * (size_t) n_vocab;
+    const int id_max = m_out[t];
+    const int id_dr = m_tok[t + 1];
+    if (id_max < 0 || id_max >= n_vocab || id_dr < 0 || id_dr >= n_vocab) {
+        if (threadIdx.x == 0) {
+            m_cars[t * 2 + 0] = 1e30f;
+            m_cars[t * 2 + 1] = -1e30f;
+        }
+        return;
+    }
+    const float lmax = row[id_max];
+    const float ldr = row[id_dr];
+    float local_sum = 0.0f;
+    for (int j = threadIdx.x; j < n_vocab; j += 256) {
+        local_sum += expf(row[j] - lmax);
+    }
+    local_sum = warp_sum(local_sum);
+    __shared__ float wsums[8];
+    if ((threadIdx.x & 31) == 0) wsums[threadIdx.x >> 5] = local_sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += wsums[w];
+        const float logZ = lmax + logf(fmaxf(tot, 1e-20f));
+        m_cars[t * 2 + 0] = lmax - ldr;
+        m_cars[t * 2 + 1] = ldr - logZ;
+    }
+}
+
+void eh_cars_rows(const float* logits, const int32_t* m_out, const int32_t* m_tok, int T, int n_vocab, float* m_cars, void* stream) {
+    if (!stream || T < 1 || n_vocab < 1 || !logits || !m_out || !m_tok || !m_cars) return;
+    eh_cars_rows_kernel<<<(unsigned) T, 256, 0, static_cast<cudaStream_t>(stream)>>>(logits, m_out, m_tok, T, n_vocab, m_cars);
+}
 }

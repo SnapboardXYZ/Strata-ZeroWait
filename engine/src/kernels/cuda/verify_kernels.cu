@@ -1513,7 +1513,9 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         eid = ids[tid];
         s_ids[tid] = eid;
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0) atomicOr(&s_bad, 1);
+        if (eid != -2 && slot < 0 && skip != nullptr) atomicOr(&s_bad, 1);
+    } else {
+        s_ids[tid] = -1;
     }
     __syncthreads();
     if (s_bad) {
@@ -1528,7 +1530,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     int first_j = tid;
     int rank_in_group = 0;
     int count_same = 0;
-    if (tid < n) {
+    if (tid < n && slot >= 0) {
         for (int j = 0; j < n; ++j) {
             if (s_ids[j] == eid) {
                 if (j < first_j) first_j = j;
@@ -1573,7 +1575,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
-    if (tid < n) {
+    if (tid < n && slot >= 0) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -1585,18 +1587,15 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        int groups;
-        if constexpr (NW == 4) groups = (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) & 0xffff;   // (the 128-thread kernel as it was)
-        else {
-            groups = 0;
+        int tot = 0;
 #pragma unroll
-            for (int w = 0; w < NW; ++w) groups += s_wsum[w];
-            groups &= 0xffff;
-        }
-        start[groups] = n;
-        start2[0] = n;
+        for (int w = 0; w < NW; ++w) tot += s_wsum[w];
+        const int groups = tot & 0xffff;
+        const int entries = tot >> 16;
+        start[groups] = entries;
+        start2[0] = entries;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = entries;
         counts[2] = 0;
         if (skip != nullptr) {
             __threadfence();
@@ -1765,12 +1764,15 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
     if (i < n) {
         e = ids[i];
         s_id[i] = e;
-        if (e < 0 || e >= n_expert || res[e] < 0) s_bad = 1;
+        if (e != -2 && (e < 0 || e >= n_expert || res[e] < 0)) s_bad = 1;
+    } else {
+        s_id[i] = -1;
     }
     __syncthreads();
     if (s_bad) { if (i == 0) *skip = 0; return; }
-    int first = i, rank = 0, size = 0;
-    if (i < n) {
+    const bool live = (i < n && e >= 0);
+    int first = live ? i : -1, rank = 0, size = 0;
+    if (live) {
         for (int j = 0; j < n; ++j) {
             const bool same = s_id[j] == e;
             if (same && j < first) first = j;
@@ -1787,8 +1789,7 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
     const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
-    if (i < n) {
-        // group of entry i = the number of first occurrences before `first`; its start = their sizes' sum
+    if (live) {
         int group = 0, gstart = 0;
         for (int j = 0; j < first; ++j)
             if (s_first[j] == j) { ++group; gstart += s_size[j]; }
@@ -1799,15 +1800,16 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
         }
         dst[gstart + rank] = i;
         tok[gstart + rank] = i / k;
-        if (i == 0) {
-            int groups = 0;
-            for (int j = 0; j < n; ++j) groups += s_first[j] == j;
-            start[groups] = n;
-            start2[0] = n;
-            counts[0] = groups;
-            counts[1] = n;
-            counts[2] = 0;
-        }
+    }
+    if (i == 0) {
+        int groups = 0, entries = 0;
+        for (int j = 0; j < n; ++j)
+            if (s_first[j] == j) { ++groups; entries += s_size[j]; }
+        start[groups] = entries;
+        start2[0] = entries;
+        counts[0] = groups;
+        counts[1] = entries;
+        counts[2] = 0;
     }
     __threadfence();
     __syncthreads();

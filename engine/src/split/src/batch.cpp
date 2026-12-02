@@ -184,7 +184,36 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         }
         int a = 1;
         if (L.s.temperature <= 0.f) {
+            static const double cars_delta = env_num("FNX_CARS_DELTA", 0.0);
+            static const double cars_pmin  = env_num("FNX_CARS_PMIN", 0.22);
             while (a < k && rows[(size_t) (b + a)] == oi[(size_t) a - 1]) ++a;
+            if (cars_delta > 0.0 && a < k) {
+                if (cand.empty()) {
+                    Engine::Penalties pen_empty;
+                    cand = e_.top_tokens(T, pen_empty);
+                }
+                while (a < k) {
+                    const int dr = rows[(size_t) (b + a)];
+                    if (dr == oi[(size_t) a - 1]) { ++a; continue; }
+                    const auto& rc = cand[(size_t) (b + a - 1)];
+                    if (rc.empty()) break;
+                    const float lmax = rc[0].first;
+                    float ldr = -1e30f;
+                    double z = 0.0;
+                    const size_t mcap = std::min<size_t>(rc.size(), 16);
+                    for (size_t m = 0; m < rc.size(); ++m) {
+                        if (m < mcap) z += std::exp((double) (rc[m].first - lmax));
+                        if (rc[m].second == dr) ldr = rc[m].first;
+                    }
+                    const double pdr = ldr > -1e20f ? std::exp((double) (ldr - lmax)) / std::max(z, 1e-12) : 0.0;
+                    if ((double) (lmax - ldr) <= cars_delta && pdr >= cars_pmin) {
+                        oi[(size_t) a - 1] = dr;
+                        ++a;
+                    } else {
+                        break;
+                    }
+                }
+            }
         } else {
             // speculative sampling as Session::generate: draft j + 1, drawn from q_j (fixed: all on it), stands with
             // probability min(1, p_j / q_j); else row j's token is drawn from max(0, p_j - q_j) normalized and the lane's

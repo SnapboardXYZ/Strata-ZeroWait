@@ -5407,6 +5407,11 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
     for (int64_t i = 0; i < k; ++i) {
         const int64_t e = ids[i];
+        if (e == -2) {
+            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+            ++d.tail_skipped;
+            continue;
+        }
         if (e < 0 || e >= d.n_expert) {
             d.failed = true;
             static thread_local char oor_buf[160];
@@ -5647,7 +5652,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int32_t e = ids[i0];
             int kd = -1;
             unsigned long long ptr = 0;
-            if (skip_d[q]) {                       // STRATA_ROUTE_TAIL_SKIP: neither copied nor computed
+            if (skip_d[q] || e == -2) {            // STRATA_ROUTE_TAIL_SKIP / EH_PRUNE: neither copied nor computed
                 for (int64_t i = i0; i < n; ++i)
                     if (first_of[i] == i0) kind[i] = -2;
                 continue;
@@ -5880,6 +5885,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!first_pass && (e < 0 || e >= d.n_expert || kind[i] != -1 || !take(e, want)))
                 continue;   // a later batch: only the CPU entries of the experts that just landed
             if (first_pass && kind[i] == -1 && e >= 0 && e < d.n_expert && !take(e, 0)) continue;   // being read: a later batch
+            if (kind[i] == -2 || e == -2) { // STRATA_ROUTE_TAIL_SKIP / EH_PRUNE: a skipped tail expert contributes zero
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                ++d.tail_skipped;
+                continue;
+            }
             if (e < 0 || e >= d.n_expert) {
                 d.failed = true;
                 static thread_local char oor_buf[160];
@@ -5890,11 +5900,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail_layer = d.layers;
                 d.fail_expert = e;
                 return;
-            }
-            if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
-                std::memset(row, 0, (size_t) H * sizeof(float));
-                ++d.tail_skipped;
-                continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;

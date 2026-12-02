@@ -1434,18 +1434,26 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 native_route_resident(logits_, ids_, w_, rr_res_, T, rr_margin_, rr_lo_, rr_hi_, nullptr, cs);
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
+        static const int eh_mtp_k = [] {
+            const char* v = std::getenv("EH_MTP_TOPK");
+            return v ? std::max(0, std::min(10, std::atoi(v))) : 0;
+        }();
+        const int64_t K_run = (T == 1 && K == 10 && eh_mtp_k >= 1 && eh_mtp_k < 10) ? (int64_t) eh_mtp_k : K;
+        if (K_run < K) {
+            strata::kernels::native_router_eh_prune(ids_, w_, 1, (int) K_run, 1.0f, (int) K_run, cs);
+        }
         g_mp.stamp(9, cs);
         if (native_experts_) {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
+            moe_group_resident(ids_, (int) (T * K_run), (int) K_run, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
             native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
             native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
-                                  (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
+                                  (int64_t) T * K_run, (int64_t) T * K_run, hit_xq_, hit_scratch_, parts_, cs);
         } else {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+            moe_group_resident(ids_, (int) (T * K_run), (int) K_run, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
             quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K_run, (int64_t) T * K_run, hit_xq_,
                            hit_xs_, hit_scratch_, parts_, cs);
         }
         g_mp.stamp(10, cs);
@@ -1462,9 +1470,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         for (int t = 0; t < T; ++t) {
             if (!(T > 1 && native_moe_combine_enabled())) {
                 if (native_moe_combine_enabled())
-                    native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+                    native_moe_combine(parts_ + (size_t) t * K_run * N, w_ + t * K_run, shared_ + t * N, y_ + t * N, N, K_run, cs);
                 else
-                    moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+                    moe_combine(parts_ + (size_t) t * K_run * N, w_ + t * K_run, shared_ + t * N, y_ + t * N, N, K_run, cs);
             }
             if (!fuse_head_gr && no_multi_gr)
                 gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);

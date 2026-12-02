@@ -2658,6 +2658,7 @@ int q8_inplace_min_out() {
 }
 #if !defined(__HIPCC__)
 #include "q8_sm60.cuh"
+#include "q8_sm70_wmma.cuh"
 #endif
 
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
@@ -2778,9 +2779,11 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             bool all = true;
             for (int j = 0; all && j < ncols; j += q8sm60::MAX_COLS) {
                 const int nj = ncols - j < q8sm60::MAX_COLS ? ncols - j : q8sm60::MAX_COLS;
-                all = q8sm60::launch(found->second.qs, found->second.d,
-                                     static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
-                                     y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
+                const Q81Block* xj = static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K);
+                float* yj = y + std::size_t(j) * std::size_t(n_out);
+                cudaStream_t sj = static_cast<cudaStream_t>(stream);
+                all = q8sm70fast::launch(found->second.qs, found->second.d, xj, yj, n_in, n_out, nj, sj) ||
+                      q8sm60::launch(found->second.qs, found->second.d, xj, yj, n_in, n_out, nj, sj);
             }
             if (all) {
                 launch_check();

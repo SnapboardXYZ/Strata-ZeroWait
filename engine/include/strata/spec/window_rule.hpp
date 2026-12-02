@@ -62,10 +62,11 @@ inline int choose_window(const WindowRuleIn& in) {
         T = 1;
         while (T < in.cap && in.dprob[T - 1] >= (float) in.spec_min_p) ++T;
     }
-    if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence: every draft so far holds
+    if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence + optional per-step spec_min_p floor
+        const int cap_eff = (in.draft_on && in.spec_min_p > 0.0) ? T : in.cap;
         T = 1;
         double chain = 1.0;
-        while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
+        while (T < cap_eff && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
     }
     return T;
 }

@@ -356,6 +356,10 @@ struct Up {
             ec.dn_off[p] = sizes[(size_t) p].first;
             ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
             if (p == ec.arena_pool) continue;
+            bool direct_vram = false;
+            for (int l = 0; l < NL; ++l)
+                if (ec.pool_of[l] == p && c.L[(size_t) l].gu_e.p != nullptr) { direct_vram = true; break; }
+            if (direct_vram) { ec.pool[p] = nullptr; continue; }
             ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: slots");
             if (track) track->push_back(ec.pool[p]);
             c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
@@ -367,6 +371,12 @@ struct Up {
             const int i = owner[(size_t) s], p = ec.pool_of[i / NEXP];
             if (p == ec.arena_pool) continue;
             const LayerW& L = c.L[(size_t) (i / NEXP)];
+            if (ec.pool[p] == nullptr && L.gu_e.p != nullptr) {
+                const size_t e = (size_t) (i % NEXP);
+                epg[(size_t) i] = (const char*) L.gu_e.p + e * L.gu_e_stride;
+                epd[(size_t) i] = (const char*) L.down_e.p + e * L.down_e_stride;
+                continue;
+            }
             char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
             ck(cudaMemcpy(at, hgu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "expert cache: fill");
             ck(cudaMemcpy(at + ec.dn_off[p], hdn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "expert cache: fill");
@@ -756,7 +766,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts) {
+               Store* store, bool host_experts, const std::vector<bool>* arena_layers = nullptr) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -803,11 +813,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
     c.L.resize(NL);
-    std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
+    std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0, nullptr), hdn(hgu.size(), nullptr);   // the experts' host copies
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
-        const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
-        const char** hd = host_experts ? hdn.data() + (size_t) l * NEXP : nullptr;
+        const bool host_this_layer = host_experts && (!arena_layers || (*arena_layers)[(size_t) l]);
+        const char** hg = host_this_layer ? hgu.data() + (size_t) l * NEXP : nullptr;
+        const char** hd = host_this_layer ? hdn.data() + (size_t) l * NEXP : nullptr;
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
         for (int h = 0; h < 2; ++h) {
             w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
@@ -1370,7 +1381,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         const auto t0 = std::chrono::steady_clock::now();
         // the PLE table first: the host reads about 24 scattered rows of it a token against one row of the token embedding, so when only part fits it is the part
         // that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left prompts at 160 tokens/s, 4K, against 2,996 locked)
-        const bool all = lock_tables({ple_table, tok_embd}).empty();
+        const bool all = lock_tables({tok_embd}).empty();
         std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
                      (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -1487,6 +1498,29 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
 #endif
     const auto t0 = std::chrono::steady_clock::now();
+    std::vector<bool> arena_layers(NL, true);
+    if (arena && how != Load::HOLD && !resident.empty()) {
+        std::vector<std::pair<size_t, size_t>> u_pools;
+        std::vector<int> p_of(NL, 0);
+        for (int l = 0; l < NL; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            const std::pair<size_t, size_t> sz{
+                (g.t(b + "ffn_gate_exps.weight").nbytes + g.t(b + "ffn_up_exps.weight").nbytes) / NEXP,
+                g.t(b + "ffn_down_exps.weight").nbytes / NEXP
+            };
+            auto it = std::find(u_pools.begin(), u_pools.end(), sz);
+            if (it == u_pools.end()) { u_pools.push_back(sz); it = u_pools.end() - 1; }
+            p_of[l] = (int) (it - u_pools.begin());
+        }
+        int ap = 0;
+        size_t most = 0;
+        for (size_t p = 0; p < u_pools.size(); ++p) {
+            size_t tot = 0;
+            for (int l = 0; l < NL; ++l) if (p_of[l] == (int) p) tot += (size_t) NEXP * (u_pools[p].first + u_pools[p].second);
+            if (tot > most) { most = tot; ap = (int) p; }
+        }
+        for (int l = 0; l < NL; ++l) arena_layers[l] = (p_of[l] == ap);
+    }
     Stager st(g, stage_groups(g), NCARD);
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
@@ -1494,7 +1528,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         th.emplace_back([&, c] {
             try {
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty());
+                          how == Load::HOLD || !resident.empty(), &arena_layers);
             } catch (const std::exception& e) {
                 errs[c] = e.what();
                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -1613,8 +1647,10 @@ void Model::free_experts() {
         c.ec = ExpertCache{};
         c.ec_owner0.clear();
         c.ec_slot0.clear();
-        for (LayerW& L : c.L) {
-            L.gu_e.p = L.down_e.p = nullptr;
+        for (int l = 0; l < NL; ++l) {
+            LayerW& L = c.L[(size_t) l];
+            if (c.ec_host_gu.size() == (size_t) NL * NEXP && c.ec_host_gu[(size_t) l * NEXP] != nullptr)
+                L.gu_e.p = L.down_e.p = nullptr;
             L.gu_e.ep = L.down_e.ep = nullptr;
         }
     });

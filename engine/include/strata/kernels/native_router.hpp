@@ -24,4 +24,6 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream);
+void native_router_eh_prune(int32_t* ids, float* weights, int n_tok, int k_keep, float cum_prob, int k_min, void* stream);
+void eh_cars_rows(const float* logits, const int32_t* m_out, const int32_t* m_tok, int T, int n_vocab, float* m_cars, void* stream);
 }

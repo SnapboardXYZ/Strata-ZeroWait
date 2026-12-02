@@ -36,6 +36,12 @@ inline ExpertResidency expert_residency(const std::vector<std::pair<size_t, size
     }
     for (int n : left)
         if (n < floor) throw std::runtime_error("expert residency: a size pool has fewer experts than a window needs");
+    int arena_pool = 0;
+    size_t most_bytes = 0;
+    for (size_t p = 0; p < pools.size(); ++p) {
+        const size_t b = (size_t) left[p] * (pools[p].first + pools[p].second);
+        if (b > most_bytes) { most_bytes = b; arena_pool = (int) p; }
+    }
     std::vector<int> order(sizes.size() * (size_t) nexp);
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] < score[(size_t) b]; });
@@ -45,6 +51,7 @@ inline ExpertResidency expert_residency(const std::vector<std::pair<size_t, size
     for (int i : order) {
         if (plan.moved >= want && added >= extra) break;
         const size_t l = (size_t) (i / nexp), p = (size_t) pool_of[l];
+        if ((int) p != arena_pool) continue;
         if (left[p] == floor) continue;
         if (plan.moved >= want) ++added;
         plan.resident[l][(size_t) (i % nexp)] = 0;

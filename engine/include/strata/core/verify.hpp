@@ -126,6 +126,14 @@ public:
     bool prepare(int T, bool& no_vram, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    void eh_set_next_tok(int32_t b0) { if (next_) next_->eh_set_next_tok(b0); else eh_next_tok_ = b0; }
+    bool eh_cars_accept(int t, float max_gap, float min_logp) const {
+        if (next_) return next_->eh_cars_accept(t, max_gap, min_logp);
+        if (!h_out_ || t < 0 || t >= 32) return false;
+        const volatile float* c = (const volatile float*) (h_out_ + 32);
+        const float gap = c[t * 2 + 0], lp = c[t * 2 + 1];
+        return gap >= -1e-3f && gap <= max_gap && lp >= min_logp;
+    }
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -808,6 +816,7 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    int32_t eh_next_tok_ = -1;
 };
 
 }  // namespace strata::core

@@ -25,6 +25,8 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> **Strata Zero-Wait (200+ tok/s Edition):** Includes Volta (`sm_70`) register-tiled multi-row `Q8_0` GEMM (`q8_sm70_wmma.cuh`), Zero-Doorbell all-resident CUDA Graph verification, True Async `DFlash2-strata1` stream overlap, 2D-Tap pinned host staging, and suffix lookup-chain continuation. See **[ZERO_WAIT_200TPS.md](ZERO_WAIT_200TPS.md)**, **[configs/dual-v100-200tps.json](configs/dual-v100-200tps.json)**, and **[Releases](../../releases)** for the prebuilt CUDA 12 binary + `DFlash2-strata1` draft pack.
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.

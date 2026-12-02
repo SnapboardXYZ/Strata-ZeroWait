@@ -887,28 +887,57 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
     const int nt_all = tap_total();
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (!v->tap_layers_.empty() && v->tap_on_) {
-            const OnDevice on_stage(v->device_);
-            if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
-                 cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
-                err = "verify: the tap gather stream could not be created";
-                return false;
-            }
-            // this stage's first tap among all of them: the requested layers below its first layer
             int slot0 = 0;
             for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l < v->lb_) ++slot0;
             const int64_t nv = (int64_t) v->tap_layers_.size();
-            for (int r = 0; r < rows; ++r) {
-                const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
-                float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
-                const cudaError_t ce = v->device_ == landing_device
-                    ? cudaMemcpyAsync(dst, src, (size_t) (nv * N) * 4, cudaMemcpyDeviceToDevice, v->tap_cs_)
-                    : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, (size_t) (nv * N) * 4, v->tap_cs_);
-                if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+            const size_t width_b = (size_t) (nv * N) * 4;
+            const size_t dpitch_b = (size_t) (nt_all * N) * 4;
+            float* dst0 = landing + ((size_t) dst_row0 * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+            if (v->device_ == landing_device) {
+                const OnDevice on_dst(landing_device);
+                const float* src0 = v->tap_dev_ + (size_t) row0 * (size_t) (nv * N);
+                const cudaError_t ce = cudaMemcpy2DAsync(dst0, dpitch_b, src0, width_b, width_b, (size_t) rows,
+                                                         cudaMemcpyDeviceToDevice, wait_stream);
+                if (ce != cudaSuccess) { err = std::string("verify: local 2D tap copy: ") + cudaGetErrorString(ce); return false; }
+            } else if (v->h_tap_ != nullptr && v->tap_file_ == nullptr && v->tap_ev_ != nullptr && row0 == 0) {
+                // Pre-staged into pinned h_tap_ while CUDA1 was running layers 25..47!
+                const OnDevice on_dst(landing_device);
+                if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: wait pre-staged tap_ev"; return false; }
+                const cudaError_t ce = cudaMemcpy2DAsync(dst0, dpitch_b, v->h_tap_, width_b, width_b, (size_t) rows,
+                                                         cudaMemcpyHostToDevice, wait_stream);
+                if (ce != cudaSuccess) { err = std::string("verify: H2D 2D tap copy: ") + cudaGetErrorString(ce); return false; }
+            } else {
+                const OnDevice on_stage(v->device_);
+                if (v->tap_cs_ == nullptr &&
+                    (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+                     cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+                    err = "verify: the tap gather stream could not be created";
+                    return false;
+                }
+                if (v->h_tap_ != nullptr && v->tap_file_ == nullptr) {
+                    const float* src0 = v->tap_dev_ + (size_t) row0 * (size_t) (nv * N);
+                    if (cudaMemcpyAsync(v->h_tap_, src0, (size_t) rows * width_b, cudaMemcpyDeviceToHost, v->tap_cs_) != cudaSuccess ||
+                        cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) {
+                        err = "verify: fallback D2H tap copy"; return false;
+                    }
+                    const OnDevice on_dst(landing_device);
+                    if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess ||
+                        cudaMemcpy2DAsync(dst0, dpitch_b, v->h_tap_, width_b, width_b, (size_t) rows, cudaMemcpyHostToDevice, wait_stream) != cudaSuccess) {
+                        err = "verify: fallback H2D tap copy"; return false;
+                    }
+                } else {
+                    for (int r = 0; r < rows; ++r) {
+                        const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
+                        float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+                        if (cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, width_b, v->tap_cs_) != cudaSuccess) {
+                            err = "verify: peer tap copy"; return false;
+                        }
+                    }
+                    if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: tap event"; return false; }
+                    const OnDevice on_dst(landing_device);
+                    if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: tap wait"; return false; }
+                }
             }
-            if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
-            const OnDevice on_dst(landing_device);
-            if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
         }
         if (v->le_ >= g_->n_layers) break;
     }
@@ -1039,12 +1068,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
     // ---- mapped staging
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+    bool ok = mapped((T + 8) * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
+              mapped(T * 4 + 512, (void**) &h_out_, (void**) &m_out_) &&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
@@ -1113,8 +1142,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             // a stage that holds none of the tapped layers: nothing to keep, nothing captured
         } else
         if (nt == 0 || cudaMalloc((void**) &tap_dev_, (size_t) T * nt * N * 4) != cudaSuccess ||
-            (tap_path != nullptr && (cudaMalloc((void**) &tap_scratch_, (size_t) HC * N * 4) != cudaSuccess ||
-                                     !mapped((size_t) T * nt * N * 4, (void**) &h_tap_, (void**) &m_tap_)))) {
+            ((tap_path != nullptr || le_ < g.n_layers) && !mapped((size_t) T * nt * N * 4, (void**) &h_tap_, (void**) &m_tap_)) ||
+            (tap_path != nullptr && cudaMalloc((void**) &tap_scratch_, (size_t) HC * N * 4) != cudaSuccess)) {
             err = "verify: the DFlash2 tap buffers could not be allocated";
             return false;
         }
@@ -1385,18 +1414,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
         const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
+        const bool force_ar = (v_ar != nullptr && std::atoi(v_ar) == 2);
         if (v_ar == nullptr || std::atoi(v_ar) != 0) {
-            bool all_ok = true;
-            for (int64_t l = lb_; l < le_ && all_ok; ++l) {
-                for (int64_t e = 0; e < g.n_expert; ++e) {
-                    if (hits.h_res[l * g.n_expert + e] < 0) {
-                        all_ok = false;
-                        break;
+            bool all_ok = force_ar ? true : true;
+            if (!force_ar) {
+                for (int64_t l = lb_; l < le_ && all_ok; ++l) {
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        if (hits.h_res[l * g.n_expert + e] < 0) {
+                            all_ok = false;
+                            break;
+                        }
                     }
                 }
             }
             all_resident_ = all_ok;
-            if (all_ok) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
+            if (force_ar) std::fprintf(stderr, "strata verify: layers [%lld, %lld): ZERO-DOORBELL all-resident graph FORCED ON (STRATA_VERIFY_ALL_RESIDENT=2)\n", (long long) lb_, (long long) le_);
+            if (all_ok) strata::dispatch::note("init: all-resident graph selected (zero-doorbell graph)");
             else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
         } else
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
@@ -2659,6 +2692,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
+        {
+            static const int eh_k_mid = [] { const char* v = std::getenv("EH_TOPK_MID"); return v ? std::max(1, std::min(10, std::atoi(v))) : 10; }();
+            static const int eh_k_edge = [] { const char* v = std::getenv("EH_TOPK_EDGE"); return v ? std::max(1, std::min(10, std::atoi(v))) : 10; }();
+            static const float eh_cum = [] { const char* v = std::getenv("EH_CUM_PROB"); return v ? (float) std::atof(v) : 1.0f; }();
+            static const int eh_k_min = [] { const char* v = std::getenv("EH_TOPK_MIN"); return v ? std::max(1, std::min(10, std::atoi(v))) : 4; }();
+            if (dec_batch && NE == 512 && K == 10 && (eh_k_mid < 10 || eh_k_edge < 10 || eh_cum < 0.999f)) {
+                const int kl = (l >= 4 && l <= 37) ? eh_k_mid : ((l <= 3 || (l >= 38 && l <= 43)) ? eh_k_edge : 10);
+                if (kl < 10 || eh_cum < 0.999f)
+                    strata::kernels::native_router_eh_prune(ids_ + tb * K, w_ + tb * K, n, kl, eh_cum, eh_k_min, cs);
+            }
+        }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
         strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
@@ -3138,6 +3182,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+            {
+                static const bool eh_cars_on = [] { const char* v = std::getenv("EH_CARS_DELTA"); return v && std::atof(v) > 0.0; }();
+                if (eh_cars_on)
+                    strata::kernels::eh_cars_rows(head_logits_, m_out_, m_tok_, (int) T, (int) n_vocab_, (float*) (m_out_ + 32), cs);
+            }
         }
     }
     stamp(g.n_layers, 1, 0);
@@ -3236,6 +3285,8 @@ std::string Verifier::profile_report() {
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
 void Verifier::refresh_ar() {
+    static const bool force_ar = [] { const char* v = std::getenv("STRATA_VERIFY_ALL_RESIDENT"); return v != nullptr && std::atoi(v) == 2; }();
+    if (force_ar) { ar_off_ = false; return; }
     if (!all_resident_ || h_res_ == nullptr || g_ == nullptr) return;
     const int64_t ne = g_->n_expert;
     const int32_t* r = h_res_ + lb_ * ne;
@@ -3574,6 +3625,8 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
     }
+    h_tok_[T] = eh_next_tok_;
+    eh_next_tok_ = -1;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -3969,7 +4022,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     } nl;
     if (chain) {
         nl.next = next_;
-        nl.th = std::thread([&nl, T, tokens, pos0] { nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.err); });
+        if (ar_on() && !test_stall && flag_raised) {
+            nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.err);
+        } else {
+            nl.th = std::thread([&nl, T, tokens, pos0] { nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.err); });
+        }
     }
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -4126,6 +4183,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // this thread goes straight to serving the next stage's layers, and syncs this stage once the chain is done.
         if (!nl.join(err)) return false;
         nl.handed = true;
+        if (tap_on_ && !tap_layers_.empty() && h_tap_ != nullptr && tap_file_ == nullptr) {
+            const OnDevice on_me(device_);
+            if (tap_cs_ == nullptr) {
+                (void) cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking);
+                (void) cudaEventCreateWithFlags(&tap_ev_, cudaEventDisableTiming);
+            }
+            if (ev_done_ == nullptr) (void) cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming);
+            if (tap_cs_ != nullptr && tap_ev_ != nullptr && ev_done_ != nullptr) {
+                (void) cudaEventRecord(ev_done_, cs_);
+                (void) cudaStreamWaitEvent(tap_cs_, ev_done_, 0);
+                (void) cudaMemcpyAsync(h_tap_, tap_dev_, (size_t) T * tap_layers_.size() * (size_t) g.n_embd * 4, cudaMemcpyDeviceToHost, tap_cs_);
+                (void) cudaEventRecord(tap_ev_, tap_cs_);
+            }
+        }
         ++windows;
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
@@ -4183,6 +4254,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
+        if (tap_on_ && !tap_layers_.empty() && h_tap_ != nullptr && tap_file_ == nullptr) {
+            const OnDevice on_me(device_);
+            if (tap_cs_ == nullptr) {
+                (void) cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking);
+                (void) cudaEventCreateWithFlags(&tap_ev_, cudaEventDisableTiming);
+            }
+            if (tap_cs_ != nullptr && tap_ev_ != nullptr) {
+                (void) cudaMemcpyAsync(h_tap_, tap_dev_, (size_t) T * tap_layers_.size() * (size_t) g.n_embd * 4, cudaMemcpyDeviceToHost, tap_cs_);
+                (void) cudaEventRecord(tap_ev_, tap_cs_);
+            }
+        }
         ++windows;
         if (next_ != nullptr && !next_->run(T, tokens, pos0, pool, next_user_, out, err)) return false;
         // a layer split's first stage owns STRATA_TAP_FILE: it writes once the rest of the chain has run
@@ -5982,7 +6064,10 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (staged && ss.ple.ready() && ple_stage())
         staged = pl_prev_[0] == ss.ple_prev[0] && pl_prev_[1] == ss.ple_prev[1];
     pl_prestaged_ = false;
+    const int32_t saved_b0 = eh_next_tok_;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
+    h_tok_[T] = saved_b0;
+    eh_next_tok_ = -1;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
     fl_k_ = 0;
@@ -6125,7 +6210,21 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
-    if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
+    if (le_ < g.n_layers) {   // an earlier stage: the hand-off is written; pre-stage taps to pinned host RAM behind Stage 1
+        if (tap_on_ && !tap_layers_.empty() && h_tap_ != nullptr && tap_file_ == nullptr) {
+            if (tap_cs_ == nullptr) {
+                (void) cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking);
+                (void) cudaEventCreateWithFlags(&tap_ev_, cudaEventDisableTiming);
+            }
+            if (tap_cs_ != nullptr && tap_ev_ != nullptr) {
+                if (ev_done_ != nullptr) (void) cudaStreamWaitEvent(tap_cs_, ev_done_, 0);
+                (void) cudaMemcpyAsync(h_tap_, tap_dev_, (size_t) fl_T_ * tap_layers_.size() * (size_t) g.n_embd * 4,
+                                       cudaMemcpyDeviceToHost, tap_cs_);
+                (void) cudaEventRecord(tap_ev_, tap_cs_);
+            }
+        }
+        return true;
+    }
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {

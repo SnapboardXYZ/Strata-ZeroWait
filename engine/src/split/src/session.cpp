@@ -485,7 +485,33 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.launch_ms += e_.last_launch_ms;
         int n = 1;
         if (!sample) {
+            static const double cars_delta = env_num("FNX_CARS_DELTA", 0.0);
+            static const double cars_pmin  = env_num("FNX_CARS_PMIN", 0.22);
             while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
+            if (cars_delta > 0.0 && n < (int) rows.size()) {
+                Engine::Penalties pen_empty;
+                const auto cand = e_.top_tokens((int) rows.size(), pen_empty);
+                while (n < (int) rows.size()) {
+                    if (rows[n] == o[n - 1]) { ++n; continue; }
+                    const auto& rc = cand[(size_t) (n - 1)];
+                    if (rc.empty()) break;
+                    const float lmax = rc[0].first;
+                    float ldr = -1e30f;
+                    double z = 0.0;
+                    const size_t mcap = std::min<size_t>(rc.size(), 16);
+                    for (size_t m = 0; m < rc.size(); ++m) {
+                        if (m < mcap) z += std::exp((double) (rc[m].first - lmax));
+                        if (rc[m].second == rows[n]) ldr = rc[m].first;
+                    }
+                    const double pdr = ldr > -1e20f ? std::exp((double) (ldr - lmax)) / std::max(z, 1e-12) : 0.0;
+                    if ((double) (lmax - ldr) <= cars_delta && pdr >= cars_pmin) {
+                        o[(size_t) (n - 1)] = rows[n];
+                        ++n;
+                    } else {
+                        break;
+                    }
+                }
+            }
         } else {
             // speculative sampling: draft rows[j + 1], drawn from q_j (a fixed draft: q_j is all on it), stands with
             // probability min(1, p_j / q_j); else row j's token is drawn from max(0, p_j - q_j) normalized, and the window
