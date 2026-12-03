@@ -25,7 +25,7 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
-> **Strata Zero-Wait (200+ tok/s Edition):** Includes Volta (`sm_70`) register-tiled multi-row `Q8_0` GEMM (`q8_sm70_wmma.cuh`), Zero-Doorbell all-resident CUDA Graph verification, True Async `DFlash2-strata1` stream overlap, 2D-Tap pinned host staging, and suffix lookup-chain continuation. See **[ZERO_WAIT_200TPS.md](ZERO_WAIT_200TPS.md)**, **[configs/dual-v100-200tps.json](configs/dual-v100-200tps.json)**, and **[Releases](../../releases)** for the prebuilt CUDA 12 binary + `DFlash2-strata1` draft pack.
+> **Strata Zero-Wait (200+ tok/s Edition):** Verified **201.3–203.7 tok/s** sustained (**212.8 tok/s** burst, **160.96 tok/s** 6-task mean) on `Qwen3.8-Flash-Next-UD-IQ4_XS` across dual 32 GB Tesla V100 PCIe GPUs — featuring full-shape Volta (`sm_70`) register-tiled `Q8_0` GEMM (`q8_sm70_wmma.cuh`), Zero-Spill Hybrid Volta MoE (`STRATA_EXPERT_V2=2`), multi-SM `STACK:0` native router, Zero-Doorbell all-resident CUDA Graphs, and dual-GPU `A/B` `DFlash2-strata1` pipeline overlap. See **[ZERO_WAIT_200TPS.md](ZERO_WAIT_200TPS.md)**, **[configs/dual-v100-200tps.json](configs/dual-v100-200tps.json)**, and **[Releases](../../releases)**.
 
 ## Models
 

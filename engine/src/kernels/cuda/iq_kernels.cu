@@ -6607,7 +6607,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
 template<int TG>
-__global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, (TG == 21 || TG == 20 || TG == 18 || TG == 16 || TG == 14 || TG == 8 || TG == 42) ? 4 : ((TG == 23) ? 3 : 2)) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_tok,
@@ -7129,7 +7129,30 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
-    static const bool v2 = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v && v[0] == '1'; }();
+    static const int v2_mode = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v ? std::atoi(v) : 0; }();
+    if (v2_mode == 2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && g_exp_phase == 0 &&
+        (grid_groups <= 0 || grid_groups >= cap_groups) &&
+        (L.gu_type == 21 || L.gu_type == 23) && (L.d_type == 20 || L.d_type == 8) &&
+        L.n_embd == 2560 && L.n_ff == 640) {
+        static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+        const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        if (L.gu_type == 21) native_gu_fused_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        else native_gu_fused_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        if (L.d_type == 20) {
+            const dim3 gd((unsigned) (L.n_embd / (8 * 4)), (unsigned) cap_groups);
+            if (ts) s26_down_l_kernel<true, 4, true, true, 1><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else s26_down_l_kernel<true, 4, true, false, 1><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else {
+            const dim3 gd_lds((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+            const size_t sh_d = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+            native_down_lds_kernel<8><<<gd_lds, 256, sh_d, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        }
+        strata::dispatch::kernel(strata::dispatch::kExpert, 1, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+        check("native_expert_grouped (v2-volta-hybrid)");
+        return;
+    }
+    const bool v2 = (v2_mode == 1);
     if (v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
         // S26 STRATA_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();

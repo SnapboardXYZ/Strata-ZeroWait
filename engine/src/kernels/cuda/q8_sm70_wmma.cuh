@@ -157,14 +157,22 @@ inline bool launch_mr(const int8_t* qs, const half* d, const Q81Block* x, float*
 
 template<int NCOLS>
 inline bool launch_cols(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
-    if (n_out >= 10240) return launch_mr<NCOLS, 4>(qs, d, x, y, n_in, n_out, s);
-    return launch_mr<NCOLS, 2>(qs, d, x, y, n_in, n_out, s);
+    if constexpr (NCOLS == 1) {
+        if (n_out >= 4096) return launch_mr<1, 2>(qs, d, x, y, n_in, n_out, s);
+        return launch_mr<1, 1>(qs, d, x, y, n_in, n_out, s);
+    } else {
+        if (n_out >= 4096) return launch_mr<NCOLS, 4>(qs, d, x, y, n_in, n_out, s);
+        if (n_out >= 1024) return launch_mr<NCOLS, 2>(qs, d, x, y, n_in, n_out, s);
+        return launch_mr<NCOLS, 1>(qs, d, x, y, n_in, n_out, s);
+    }
 }
 
 inline bool launch(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
-    if (!enabled() || ncols < 4 || ncols > 8 || (n_in & 31) != 0) return false;
-    if (!(n_out >= 10240 || n_in >= 4096)) return false;
+    if (!enabled() || ncols < 1 || ncols > 8 || (n_in & 31) != 0 || n_in < 128 || n_out < 64) return false;
     switch (ncols) {
+        case 1: return launch_cols<1>(qs, d, x, y, n_in, n_out, s);
+        case 2: return launch_cols<2>(qs, d, x, y, n_in, n_out, s);
+        case 3: return launch_cols<3>(qs, d, x, y, n_in, n_out, s);
         case 4: return launch_cols<4>(qs, d, x, y, n_in, n_out, s);
         case 5: return launch_cols<5>(qs, d, x, y, n_in, n_out, s);
         case 6: return launch_cols<6>(qs, d, x, y, n_in, n_out, s);

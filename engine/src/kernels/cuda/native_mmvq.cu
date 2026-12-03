@@ -2652,7 +2652,7 @@ int q8_inplace_min_out() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_Q8_INPLACE_MIN_OUT");
         const int n = e ? std::atoi(e) : 0;
-        return n >= 1 ? n : 640;
+        return n >= 1 ? n : 64;
     }();
     return v;
 }
