@@ -4352,6 +4352,17 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
     else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
 }
 
+template<bool TS>
+void s26_q8d_launch_l(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                      const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                      const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
+    const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * 4)), (unsigned) cap_groups);
+    s26_gu_l_kernel<true, true, 4, true, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
+    const dim3 gd((unsigned) (L.n_embd / (8 * 4)), (unsigned) cap_groups);
+    s27_down_kernel<8, true, 4, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+}
+
 // ---- EXPDEC launch: knobs, shapes, rows per block
 int env_int_or(const char* name, int dflt) {
     const char* v = std::getenv(name);
@@ -7130,6 +7141,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                                         hq, out, (long long) cap_entries * L.n_ff);
         check("native_expert_grouped (v2)");
         return;
+    }
+    if (v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 21 && L.d_type == 8 && L.n_embd == 2560 && L.n_ff == 640) {
+        static const bool q8d_on = [] { const char* v = std::getenv("STRATA_S26_Q8D"); return v == nullptr || v[0] != '0'; }();
+        if (q8d_on) {
+            static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+            const long long nh = (long long) cap_entries * L.n_ff;
+            if (ts) s26_q8d_launch_l<true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+            else s26_q8d_launch_l<false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+            check("native_expert_grouped (v2 q8d)");
+            return;
+        }
     }
     // stream B: UD-Q4_K_XL's Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down (see S27 above)
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved

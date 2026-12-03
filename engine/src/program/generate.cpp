@@ -20283,8 +20283,8 @@ int main(int argc, char** argv) {
                 return v != nullptr && v[0] != '\0' ? (float) std::atof(v) : -1.0f;
             }();
             float pl_theta = [&] {
-                const char* v = pipe_dbg_env("STRATA_PIPELINE_THETA");
-                return v ? (float) std::atof(v) : (pl_hit_min >= 0.0f ? -1.0f : 0.2f);
+                const char* v = std::getenv("STRATA_PIPELINE_THETA");
+                return (v != nullptr && v[0] != '\0') ? (float) std::atof(v) : (pl_hit_min >= 0.0f ? -1.0f : 0.2f);
             }();
             // The drafter's chain behind a window runs the steps the outputs before them call for (chain_extend), not
             // every step it has graphs for.  STRATA_PIPELINE_LAZY_CHAIN=1 (opt-in): that; unset, the whole chain at once.
@@ -22182,6 +22182,8 @@ int main(int argc, char** argv) {
                         pa *= (i < strata::core::Dflash2Drafter::kDrafts ? pp[i] : df2_prev_B.prob[i]);
                     }
                     if (pl_agree && !agree) { pa *= 0.25f; ++pl_disagree; }
+                    static const float df2_b_minp_on = [] { const char* v = std::getenv("STRATA_DF2_B_MINP"); return v ? (float) std::atof(v) : 0.38f; }();
+                    static const float df2_opp_pon_on = [] { const char* v = std::getenv("STRATA_DF2_OPP_PON"); return v ? (float) std::atof(v) : 0.0f; }();
                     const int base = df2_prev_B.T - 1;
                     if (!df2_prev_B.sfx && base < strata::core::Dflash2Drafter::kDrafts) {
                         nB.seq = df2_prev_B.seq + 1;
@@ -22191,14 +22193,14 @@ int main(int argc, char** argv) {
                         const int cap_b = std::min(S, (int) strata::core::Dflash2Drafter::kDrafts - base);
                         while (nB.T < cap_b) {
                             const float pr = pp[base + nB.T];
-                            if (pr < 0.38f) break;
+                            if (pr < df2_b_minp_on) break;
                             nB.tok[nB.T] = dd[base + nB.T];
                             nB.prob[nB.T - 1] = pr;
                             ++nB.T;
                         }
                         nB.p_on = pa * pp[base];
                         nB.row = cal_row(nB.p_on, false);
-                        nB.go = gate_pass(nB.p_on, false);
+                        nB.go = (df2_opp_pon_on > 0.0f && nB.p_on >= df2_opp_pon_on) || gate_pass(nB.p_on, false);
                         nB.ready = true;
                         nB.made = true;
                     }
@@ -22528,6 +22530,7 @@ int main(int argc, char** argv) {
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
+                        if (o.lookup_chain > 0) extra_sources_append(&outp[(size_t) i], 1);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
@@ -22663,21 +22666,33 @@ int main(int argc, char** argv) {
                                 nA.p = A.p + a + 1;
                                 nA.tok[0] = outp[(size_t) a];
                                 nA.T = 1;
-                                bool split_ab = (S_a - 1) < (int) strata::core::Dflash2Drafter::kDrafts;
-                                float pa_pre = 1.0f;
-                                for (int j = 0; split_ab && j < S_a - 1; ++j) {
-                                    if (pp[j] < 0.38f) split_ab = false;
-                                    pa_pre *= pp[j];
-                                }
-                                if (split_ab) {
-                                    const float b0_p = pp[S_a - 1];
-                                    if (b0_p < 0.36f || !gate_pass(pa_pre * b0_p, false))
-                                        split_ab = false;
+                                static const float df2_split_minp = [] { const char* v = std::getenv("STRATA_DF2_SPLIT_MINP"); return v ? (float) std::atof(v) : 0.38f; }();
+                                static const float df2_b_minp = [] { const char* v = std::getenv("STRATA_DF2_B_MINP"); return v ? (float) std::atof(v) : 0.38f; }();
+                                static const float df2_opp_minp = [] { const char* v = std::getenv("STRATA_DF2_OPP_MINP"); return v ? (float) std::atof(v) : 0.0f; }();
+                                static const float df2_opp_pon = [] { const char* v = std::getenv("STRATA_DF2_OPP_PON"); return v ? (float) std::atof(v) : 0.0f; }();
+                                static const bool df2_adapt_sa = [] { const char* v = std::getenv("STRATA_DF2_ADAPT_SA"); return v != nullptr && v[0] == '1'; }();
+                                auto try_split = [&](int sa_cand) -> bool {
+                                    if (sa_cand < 2 || (sa_cand - 1) >= (int) strata::core::Dflash2Drafter::kDrafts) return false;
+                                    float pa_c = 1.0f;
+                                    for (int j = 0; j < sa_cand - 1; ++j) {
+                                        if (pp[j] < df2_split_minp) return false;
+                                        pa_c *= pp[j];
+                                    }
+                                    const float b0_p = pp[sa_cand - 1];
+                                    if (b0_p < df2_b_minp) return false;
+                                    const float pon = pa_c * b0_p;
+                                    return (df2_opp_pon > 0.0f && pon >= df2_opp_pon) || gate_pass(pon, false);
+                                };
+                                int S_a_eff = S_a;
+                                bool split_ab = try_split(S_a_eff);
+                                if (!split_ab && df2_adapt_sa && S_a >= 4 && try_split(3)) {
+                                    S_a_eff = 3;
+                                    split_ab = true;
                                 }
                                 double ch_a = 1.0;
                                 const float min_p_wide = req_spec_min_p > 0.0 ? (float) req_spec_min_p : 0.14f;
                                 const double conf_wide = o.draft_conf > 0.0 ? o.draft_conf : 0.08;
-                                const int cap_a = std::min(split_ab ? S_a : S, 1 + (int) strata::core::Dflash2Drafter::kDrafts);
+                                const int cap_a = std::min(split_ab ? S_a_eff : S, 1 + (int) strata::core::Dflash2Drafter::kDrafts);
                                 while (nA.T < cap_a) {
                                     const float pr = pp[nA.T - 1];
                                     if (!split_ab) {
@@ -22690,47 +22705,79 @@ int main(int argc, char** argv) {
                                 }
                                 A = nA;
                                 pick_lookup(A, dd);
-                                // --lookup-chain: append suffix-matched continuation tokens onto !split_ab windows up to S!
+                                // --lookup-chain: append suffix-matched continuation tokens onto !split_ab windows up to S (+ spill into B!)
                                 if (!split_ab && !A.sfx && o.lookup_chain > 0 && A.T < S) {
                                     int cm = 0, csrc = -1;
                                     const int nt = chain_tail(sfx, A.tok + 1, A.T - 1, ctail);
+                                    const int ask_c = std::min((int) cbuf.size(), std::max(o.lookup_chain, (S - A.T) + S));
                                     int cn = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, A.T - 1,
-                                                                                std::min(o.lookup_chain, S - A.T), o.lookup_chain_min,
+                                                                                ask_c, std::max(o.lookup_chain_min, 3),
                                                                                 cbuf.data(), &cm, &csrc);
                                     if (cn > 0 && !chain_fixed) {
                                         double p_m = 1.0;
                                         for (int i = 0; i < A.T - 1; ++i) p_m *= (double) A.prob[i];
                                         cn = policy.chain(A.T, p_m, cn, cm);
                                     }
-                                    for (int i = 0; i < cn && A.T < S; ++i) {
-                                        A.tok[A.T] = cbuf[(size_t) i];
-                                        A.prob[A.T - 1] = 0.85f;
-                                        ++A.T;
+                                    const int room_a = S - A.T;
+                                    int take_a = std::min(cn, std::min(o.lookup_chain, room_a));
+                                    if (take_a > 0) {
+                                        ++chain_windows;
+                                        chain_drafts += take_a;
+                                        for (int i = 0; i < take_a && A.T < S; ++i) {
+                                            A.tok[A.T] = cbuf[(size_t) i];
+                                            A.prob[A.T - 1] = 0.85f;
+                                            ++A.T;
+                                        }
+                                        const int rest_c = cn - take_a;
+                                        if (A.T == S && rest_c >= 1 && !b_done && pl_lookup_pon > 0.0f) {
+                                            B = PW{};
+                                            B.seq = A.seq + 1;
+                                            B.p = A.p + A.T;
+                                            B.T = std::min(S, rest_c);
+                                            for (int i = 0; i < B.T; ++i) B.tok[i] = cbuf[(size_t) (take_a + i)];
+                                            for (int i = 1; i < B.T; ++i) B.prob[i - 1] = 0.90f;
+                                            B.p_on = pl_lookup_pon;
+                                            B.row = 10;
+                                            B.lk = true;
+                                            B.sfx_match = cm;
+                                            B.go = gate_pass(B.p_on, true);
+                                            B.ready = true;
+                                            B.made = true;
+                                            b_done = true;
+                                        }
                                     }
                                 }
                                 A.ready = true;
-                                if (split_ab && !b_done && !A.sfx && A.T == S_a && (A.T - 1) < strata::core::Dflash2Drafter::kDrafts) {
+                                const bool want_df2_b = !b_done && !A.sfx && (A.T - 1) < strata::core::Dflash2Drafter::kDrafts &&
+                                                        ((split_ab && A.T == S_a_eff) ||
+                                                         (!split_ab && df2_opp_minp > 0.0f && pp[A.T - 1] >= df2_opp_minp));
+                                if (want_df2_b) {
                                     const int base = A.T - 1;
                                     float pa = 1.0f;
                                     for (int i = 0; i + 1 < A.T; ++i) pa *= A.prob[i];
-                                    B.seq = A.seq + 1;
-                                    B.p = A.p + A.T;
-                                    B.tok[0] = dd[base];
-                                    B.T = 1;
-                                    const int cap_b = std::min(S, (int) strata::core::Dflash2Drafter::kDrafts - base);
-                                    while (B.T < cap_b) {
-                                        const float pr = pp[base + B.T];
-                                        if (pr < 0.38f) break;
-                                        B.tok[B.T] = dd[base + B.T];
-                                        B.prob[B.T - 1] = pr;
-                                        ++B.T;
+                                    const float pon = pa * pp[base];
+                                    const bool go_b = split_ab ? ((df2_opp_pon > 0.0f && pon >= df2_opp_pon) || gate_pass(pon, false))
+                                                               : (pon >= std::max(0.02f, df2_opp_pon));
+                                    if (split_ab || go_b) {
+                                        B.seq = A.seq + 1;
+                                        B.p = A.p + A.T;
+                                        B.tok[0] = dd[base];
+                                        B.T = 1;
+                                        const int cap_b = std::min(S, (int) strata::core::Dflash2Drafter::kDrafts - base);
+                                        while (B.T < cap_b) {
+                                            const float pr = pp[base + B.T];
+                                            if (pr < df2_b_minp) break;
+                                            B.tok[B.T] = dd[base + B.T];
+                                            B.prob[B.T - 1] = pr;
+                                            ++B.T;
+                                        }
+                                        B.p_on = pon;
+                                        B.row = cal_row(B.p_on, false);
+                                        B.go = go_b;
+                                        B.ready = true;
+                                        B.made = true;
+                                        b_done = true;
                                     }
-                                    B.p_on = pa * pp[base];
-                                    B.row = cal_row(B.p_on, false);
-                                    B.go = gate_pass(B.p_on, false);
-                                    B.ready = true;
-                                    B.made = true;
-                                    b_done = true;
                                 }
                                 if (B.ready && B.go && pl_prestage && !VF(0, B).in_flight() && !doomed) {
                                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};

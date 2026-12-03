@@ -2856,7 +2856,11 @@ int q6p_grid() {
 }
 
 template<int NCOLS, bool TS = false>
+#if defined(__HIPCC__)
 __launch_bounds__(WARPS * WARP, 1)
+#else
+__launch_bounds__(WARPS * WARP, 8)
+#endif
 __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int* __restrict__ qh,
                                           const int8_t* __restrict__ sc, const half* __restrict__ dpl,
                                           const Q81Block* __restrict__ x, float* __restrict__ y,
@@ -3145,12 +3149,20 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
 #endif
 }
 
+bool q6_inplace_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q6_INPLACE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 bool native_q6_k_packed_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q6_PACKED");
         return v && v[0] == '1' && v[1] == '\0';
     }();
-    return enabled;
+    return enabled || q6_inplace_on();
 }
 
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {
@@ -3172,18 +3184,30 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
         std::memcpy(packed.data() + o_sc + b * 16, host[b].scales, 16);
         std::memcpy(packed.data() + o_d + b * 2, &host[b].d, 2);
     }
+    const bool do_inplace = q6_inplace_on() && total <= bytes && what != nullptr && std::string(what) == "output head" &&
+                            std::getenv("STRATA_Q6P_SELFTEST") == nullptr;
     void* dev = nullptr;
-    if (cudaMalloc(&dev, total) != cudaSuccess) { cudaGetLastError(); return false; }
-    if (cudaMemcpy(dev, packed.data(), total, cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaFree(dev); cudaGetLastError(); return false;
+    void* owned_dev = nullptr;
+    if (do_inplace) {
+        dev = const_cast<void*>(weights);
+        if (cudaMemcpy(dev, packed.data(), total, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError(); return false;
+        }
+    } else {
+        if (cudaMalloc(&dev, total) != cudaSuccess) { cudaGetLastError(); return false; }
+        if (cudaMemcpy(dev, packed.data(), total, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(dev); cudaGetLastError(); return false;
+        }
+        owned_dev = dev;
     }
     auto* base = static_cast<uint8_t*>(dev);
-    q6_packed_registry()[weights] = Q6Packed{dev, reinterpret_cast<const int*>(base),
+    q6_packed_registry()[weights] = Q6Packed{owned_dev, reinterpret_cast<const int*>(base),
                                              reinterpret_cast<const int*>(base + o_qh),
                                              reinterpret_cast<const int8_t*>(base + o_sc),
                                              reinterpret_cast<const half*>(base + o_d), n_in, n_out};
-    std::fprintf(stderr, "strata: STRATA_Q6_PACKED=1 packed the %s (%d x %d, +%.1f MiB)\n", what, n_out, n_in,
-                 total / 1048576.0);
+    std::fprintf(stderr, "strata: %s packed the %s (%d x %d, +%.1f MiB VRAM)\n",
+                 do_inplace ? "STRATA_Q6_INPLACE=1" : "STRATA_Q6_PACKED=1", what, n_out, n_in,
+                 do_inplace ? 0.0 : total / 1048576.0);
     // STRATA_Q6P_SELFTEST=1: bitwise check against the GGUF-layout kernels (1..4 columns) and paired timings
     if (const char* v = std::getenv("STRATA_Q6P_SELFTEST"); v && (v[0] == '1' || v[0] == '2')) {
         cudaStream_t s = nullptr;
@@ -3268,7 +3292,7 @@ void native_q6_k_unpack(const void* weights) {
     auto& registry = q6_packed_registry();
     const auto found = registry.find(weights);
     if (found == registry.end()) return;
-    cudaFree(found->second.base);
+    if (found->second.base) cudaFree(found->second.base);
     registry.erase(found);
 }
 
@@ -4225,6 +4249,10 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         return false;
+    }
+    if (ggml_type == 14 && !q6_packed_registry().empty() && !g_q6_bypass) {
+        static const bool prefer_q6p = [] { const char* v = std::getenv("STRATA_Q6P_PREFER_IL"); return !(v && v[0] == '1'); }();
+        if (prefer_q6p) return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
